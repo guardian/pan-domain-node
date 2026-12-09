@@ -15,6 +15,7 @@ import { getErrorMessage } from "./getErrorMessage";
 import {
   calculateKeyObjectHashId,
   logKeyDiffs,
+  parseCookieParams,
   parseUser,
   sign,
 } from "./utils";
@@ -31,6 +32,9 @@ export function createCookie(user: User, privateKey: string): string {
   queryParams.push("authedIn=" + user.authenticatedIn.join(","));
   queryParams.push("expires=" + user.expires.toString());
   queryParams.push("multifactor=" + String(user.multifactor));
+  if (queryParams.some((param) => param.indexOf("&") !== -1)) {
+    throw new Error("Cookie values must not contain '&'");
+  }
   const combined = queryParams.join("&");
 
   const queryParamsString = Buffer.from(combined).toString("base64");
@@ -46,6 +50,13 @@ export function validateVerifiedPayload(
   validateUser: ValidateUserFn,
 ): AuthenticationResult {
   const currentTimestampInMillis = currentTime.getTime();
+
+  if (parseCookieParams(pandaCookieData) === undefined) {
+    return {
+      success: false,
+      reason: "invalid-cookie",
+    };
+  }
 
   try {
     const user: User = parseUser(pandaCookieData);

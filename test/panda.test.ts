@@ -16,7 +16,7 @@ import {
 } from "../src/panda";
 
 import { CookiePayload, decodeBase64 } from "../src/cookiePayload";
-import { calculateKeyObjectHashId, parseUser } from "../src/utils";
+import { calculateKeyObjectHashId, parseUser, sign } from "../src/utils";
 import {
   generatePublicKey,
   privateKey,
@@ -164,6 +164,20 @@ describe("validateVerifiedPayload", function () {
 });
 
 describe("createCookie", function () {
+  it("should refuse to sign values containing '&'", function () {
+    const user: User = {
+      firstName: "Test",
+      lastName: "User&email=attacker@guardian.co.uk",
+      email: "test.user@bbc.co.uk",
+      authenticatingSystem: "test",
+      authenticatedIn: ["test"],
+      expires: 1234,
+      multifactor: true,
+    };
+
+    expect(() => createCookie(user, privateKey)).toThrow("must not contain '&'");
+  });
+
   it("should return the same cookie based on the user details being provided", function () {
     const user: User = {
       firstName: "Test",
@@ -448,6 +462,32 @@ describe("panda class", function () {
         });
       }
     });
+
+    it.each([
+      [
+        "duplicate keys",
+        "firstName=Test&lastName=User&email=test.user@bbc.co.uk&system=test&authedIn=test&expires=1234&multifactor=true&email=test.user@guardian.co.uk",
+      ],
+      [
+        "a segment without '='",
+        "firstName=Test&lastName=User&email=test.user@guardian.co.uk&system=test&authedIn=test&expires=1234&multifactor=true&junk",
+      ],
+    ])(
+      "should fail with invalid-cookie if the signed data has %s",
+      async (_name, data) => {
+        jest.setSystemTime(100);
+        const panda = await createDefaultPandaWith({
+          validateUser: guardianValidation,
+        });
+        const cookie = `${Buffer.from(data).toString("base64")}.${sign(data, privateKey)}`;
+
+        const result = await panda.verify(`cookiename=${cookie}`);
+        expect(result).toStrictEqual({
+          success: false,
+          reason: "invalid-cookie",
+        });
+      },
+    );
 
     it("should fail with invalid-cookie if the data has been tampered with", async () => {
       jest.setSystemTime(100);
