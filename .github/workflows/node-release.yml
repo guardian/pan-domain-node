@@ -3,31 +3,45 @@ name: Publish to npm
 on:
   # Trigger on a label being added to a PR, and publish a canary versions of all packages with waiting changesets to npm.
   # Use `make changeset` to add a new changeset.
+  # Only `labeled` is used (not `synchronize`): new pushes to a PR need the label to be re-applied
+  # (the label is removed after each run), so every canary publish is an explicit decision.
   pull_request:
-    types: [labeled, synchronize]
+    types: [labeled]
   # Trigger for standard (changesets) release after CI on main
   workflow_run:
     workflows: [CI]
     branches: [main]
     types: [completed]
 
-permissions:
-  contents: write
-  pull-requests: write
-  id-token: write
+# No permissions by default: each job is granted only what it needs.
+permissions: {}
 
 jobs:
-  release-canaries:
-    if: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, '🐥 Canaries') }}
+  # Runs (untrusted) PR code: install, version, build, test and pack.
+  # This job MUST NOT have `id-token: write` or any write permissions/secrets.
+  canary-build:
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.label.name == '🐥 Canaries' &&
+      github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      name: ${{ steps.pack.outputs.name }}
+      version: ${{ steps.pack.outputs.version }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
+          ref: ${{ github.event.pull_request.head.sha }}
           # This makes Actions fetch all Git history so that Changesets can
           # generate changelogs with the correct commits
           fetch-depth: 0
+          persist-credentials: false
 
-      - uses: ./.github/actions/setup-node-and-npm-for-publishing
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version-file: ".tool-versions"
 
       - name: Install
         run: npm ci
@@ -45,52 +59,139 @@ jobs:
       - name: Test
         run: npm run test
 
-      - name: Release
-        uses: changesets/action@v1
-        id: publish-canary
-        with:
-          # currently, you have to tag releases in git to get the action output to appear
-          # https://github.com/changesets/action/issues/141
-          # publish: npx changeset publish --no-git-tag --tag canary
-          publish: npx changeset publish --tag canary
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Pack
+        id: pack
+        run: |
+          mkdir -p canary-dist
+          npm pack --pack-destination canary-dist
+          echo "name=$(jq -r .name package.json)" >> "$GITHUB_OUTPUT"
+          echo "version=$(jq -r .version package.json)" >> "$GITHUB_OUTPUT"
 
-      - uses: actions/github-script@v8
-        if: steps.publish-canary.outputs.published == 'true'
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          github-token: ${{secrets.GITHUB_TOKEN}}
+          name: canary-package
+          path: canary-dist/*.tgz
+          if-no-files-found: error
+          retention-days: 1
+
+  # Privileged job: can mint an npm OIDC token. It never checks out or runs PR code;
+  # it only publishes the tarball built above, under the `canary` dist-tag.
+  canary-publish:
+    needs: canary-build
+    runs-on: ubuntu-latest
+    # Protect this environment with required reviewers, and pin the npm trusted publisher to it.
+    environment: npm-canary
+    permissions:
+      id-token: write
+    outputs:
+      name: ${{ steps.inspect.outputs.name }}
+      version: ${{ steps.inspect.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: canary-package
+          path: canary-dist
+
+      # No npm cache here: caches written by the unprivileged job must not be restored in this job.
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24
+
+      # See https://docs.npmjs.com/trusted-publishers
+      - name: Install suitable NPM version for trusted publishing
+        run: npm install -g npm@11.10.1
+
+      - name: Inspect package
+        id: inspect
+        run: |
+          shopt -s nullglob
+          tarballs=(canary-dist/*.tgz)
+          if [ "${#tarballs[@]}" -ne 1 ]; then
+            echo "Expected exactly one tarball, found ${#tarballs[@]}" >&2
+            exit 1
+          fi
+          tarball="${tarballs[0]}"
+          name=$(tar -xOzf "$tarball" package/package.json | jq -r .name)
+          version=$(tar -xOzf "$tarball" package/package.json | jq -r .version)
+          if [ "$name" != "@guardian/pan-domain-node" ]; then
+            echo "Unexpected package name: $name" >&2
+            exit 1
+          fi
+          if [[ ! "$version" =~ -canary- ]]; then
+            echo "Not a canary version: $version (is there a changeset in this PR?)" >&2
+            exit 1
+          fi
+          echo "tarball=$tarball" >> "$GITHUB_OUTPUT"
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Publish canary
+        run: npm publish "$TARBALL" --tag canary --provenance --access public --ignore-scripts
+        env:
+          TARBALL: ${{ steps.inspect.outputs.tarball }}
+
+  canary-comment:
+    needs: [canary-build, canary-publish]
+    if: ${{ always() && needs.canary-build.result != 'skipped' }}
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
+    steps:
+      - uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
           script: |
-            const publishedPackages = JSON.parse(process.env.PUBLISHED_PACKAGES);
-            github.rest.issues.createComment({
-              issue_number: context.issue.number,
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              body: [
-                `> [!NOTE]`,
-                `> The following canaries were published to NPM:`,
-                `>`,
-                ...publishedPackages.map((pkg) => `> - [\`${pkg.name}@${pkg.version}\`](https://www.npmjs.com/package/${pkg.name}/v/${pkg.version})`),
-                '',
-                '🐥'
-              ].join('\n')
-            });
-            github.rest.issues.removeLabel({
+            const { PUBLISH_RESULT, PACKAGE_NAME, PACKAGE_VERSION } = process.env;
+            if (PUBLISH_RESULT === 'success') {
+              await github.rest.issues.createComment({
+                issue_number: context.issue.number,
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                body: [
+                  `> [!NOTE]`,
+                  `> The following canaries were published to NPM:`,
+                  `>`,
+                  `> - [\`${PACKAGE_NAME}@${PACKAGE_VERSION}\`](https://www.npmjs.com/package/${PACKAGE_NAME}/v/${PACKAGE_VERSION})`,
+                  '',
+                  '🐥'
+                ].join('\n')
+              });
+            }
+            // Always remove the label, so that a new canary needs the label to be re-applied.
+            await github.rest.issues.removeLabel({
               owner: context.repo.owner,
               repo: context.repo.repo,
               issue_number: context.issue.number,
               name: '🐥 Canaries',
-            });
+            }).catch((error) => core.warning(`Could not remove label: ${error.message}`));
         env:
-          PUBLISHED_PACKAGES: ${{ steps.publish-canary.outputs.publishedPackages }}
+          PUBLISH_RESULT: ${{ needs.canary-publish.result }}
+          PACKAGE_NAME: ${{ needs.canary-publish.outputs.name }}
+          PACKAGE_VERSION: ${{ needs.canary-publish.outputs.version }}
+
   CD:
     name: Manage main-branch release
-    # only run if CI is successful
-    if: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' }}
+    # only run if CI is successful for a push to main in this repository
+    # (CI also runs for PRs, whose head branch could be called `main`, e.g. from a fork)
+    if: >-
+      github.event_name == 'workflow_run' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_branch == 'main' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
     runs-on: ubuntu-latest
+    # Protect this environment (deployment branch: main) and pin the npm trusted publisher to it.
+    environment: npm-release
+    permissions:
+      contents: write
+      pull-requests: write
+      id-token: write
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          # Publish exactly the commit that CI validated, not whatever `main` points to now.
+          ref: ${{ github.event.workflow_run.head_sha }}
 
       - uses: ./.github/actions/setup-node-and-npm-for-publishing
 
@@ -104,7 +205,7 @@ jobs:
         run: npm run test
 
       - name: Use GitHub App Token
-        uses: actions/create-github-app-token@v1
+        uses: actions/create-github-app-token@d72941d797fd3113feb6b93fd0dec494b13a2547 # v1
         id: app-token
         with:
           app-id: ${{ secrets.GU_CHANGESETS_APP_ID }}
@@ -117,7 +218,7 @@ jobs:
 
       - name: Create Release Pull Request or Publish to npm
         id: changesets
-        uses: changesets/action@v1
+        uses: changesets/action@a45c4d594aa4e2c509dc14a9f2b3b67ba3780d0d # v1.9.0
         with:
           publish: npx changeset publish
           title: "🦋 Release package updates"
