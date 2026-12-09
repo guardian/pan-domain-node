@@ -122,6 +122,12 @@ export class PanDomainAuthentication {
   keyUpdateTimer?: NodeJS.Timeout;
   s3Client: S3;
 
+  static readonly initialRetryBackoffMillis = 1000;
+  static readonly maxRetryBackoffMillis = 30 * 1000;
+  private refreshInFlight?: Promise<crypto.KeyObject[]>;
+  private nextRetryAt = 0;
+  private retryBackoffMillis = PanDomainAuthentication.initialRetryBackoffMillis;
+
   static async builder({
     cookieName,
     region,
@@ -133,6 +139,8 @@ export class PanDomainAuthentication {
     const s3Client = new S3({
       region,
       credentials: credentialsProvider,
+      // Bound how long a (shared) key refresh can hang for.
+      requestHandler: { connectionTimeout: 5000, requestTimeout: 10000 },
     });
     const publicKey = await fetchPublicKey({
       s3: s3Client,
@@ -186,31 +194,54 @@ export class PanDomainAuthentication {
 
   async getPublicKeys(): Promise<crypto.KeyObject[]> {
     const publicKeyHolder = this.publicKey;
-    const now = new Date();
-    const diff = now.getTime() - publicKeyHolder.lastUpdated.getTime();
+    const now = Date.now();
+    const isStale =
+      now - publicKeyHolder.lastUpdated.getTime() > this.keyCacheTimeInMillis;
 
-    if (diff > this.keyCacheTimeInMillis) {
-      try {
-        const newKeyHolder = await fetchPublicKey({
-          s3: this.s3Client,
-          bucket: this.bucket,
-          keyFile: this.keyFile,
-        });
-        const { keys } = newKeyHolder;
-        this.publicKey = newKeyHolder;
+    // Within the failure backoff window, keep serving the cached keys rather than hitting S3 again.
+    if (!isStale || now < this.nextRetryAt) {
+      return publicKeyHolder.keys;
+    }
 
-        logKeyDiffs(publicKeyHolder.keys, keys);
+    // Share a single in-flight fetch between all concurrent callers.
+    if (!this.refreshInFlight) {
+      this.refreshInFlight = this.refreshPublicKeys(publicKeyHolder).finally(
+        () => {
+          this.refreshInFlight = undefined;
+        },
+      );
+    }
+    return this.refreshInFlight;
+  }
 
-        return keys;
-      } catch (error) {
-        console.error(
-          `Error fetching public key from S3, falling back to cached key. Error: ${getErrorMessage(
-            error,
-          )}`,
-        );
-        return publicKeyHolder.keys;
-      }
-    } else {
+  private async refreshPublicKeys(
+    publicKeyHolder: PublicKeyHolder,
+  ): Promise<crypto.KeyObject[]> {
+    try {
+      const newKeyHolder = await fetchPublicKey({
+        s3: this.s3Client,
+        bucket: this.bucket,
+        keyFile: this.keyFile,
+      });
+      const { keys } = newKeyHolder;
+      this.publicKey = newKeyHolder;
+      this.retryBackoffMillis = PanDomainAuthentication.initialRetryBackoffMillis;
+      this.nextRetryAt = 0;
+
+      logKeyDiffs(publicKeyHolder.keys, keys);
+
+      return keys;
+    } catch (error) {
+      this.nextRetryAt = Date.now() + this.retryBackoffMillis;
+      console.error(
+        `Error fetching public key from S3, falling back to cached key (next retry in ${
+          this.retryBackoffMillis
+        }ms). Error: ${getErrorMessage(error)}`,
+      );
+      this.retryBackoffMillis = Math.min(
+        this.retryBackoffMillis * 2,
+        PanDomainAuthentication.maxRetryBackoffMillis,
+      );
       return publicKeyHolder.keys;
     }
   }

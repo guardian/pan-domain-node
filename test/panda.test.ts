@@ -303,6 +303,87 @@ describe("panda class", function () {
 
       expect(fetchesAfter).toEqual(fetchesBefore + 1);
     });
+
+    it("shares a single in-flight fetch between concurrent callers when keys are stale", async () => {
+      const mockedFetch = fetchPublicKey as jest.MockedFunction<
+        typeof fetchPublicKey
+      >;
+      const fiveMinsAgo = new Date();
+      fiveMinsAgo.setMinutes(fiveMinsAgo.getMinutes() - 5);
+      mockedFetch.mockResolvedValue({ keys: [keyOne], lastUpdated: fiveMinsAgo });
+
+      const panda = await createDefaultPandaWith();
+      const fetchesBefore = mockedFetch.mock.calls.length;
+
+      let resolveFetch: (holder: { keys: typeof keyOne[]; lastUpdated: Date }) => void = () => {};
+      mockedFetch.mockReturnValue(
+        new Promise((resolve) => {
+          resolveFetch = resolve;
+        }),
+      );
+
+      const results = Array.from({ length: 20 }, () =>
+        panda.verify("cookiename=YQ==.YQ=="),
+      );
+      expect(mockedFetch.mock.calls.length).toEqual(fetchesBefore + 1);
+
+      resolveFetch({ keys: [keyOne], lastUpdated: new Date() });
+      for (const result of await Promise.all(results)) {
+        expect(result).toStrictEqual({ success: false, reason: "invalid-cookie" });
+      }
+      expect(mockedFetch.mock.calls.length).toEqual(fetchesBefore + 1);
+    });
+
+    it("backs off after a failed fetch, and resets the backoff after a successful one", async () => {
+      const errorSpy = jest.spyOn(console, "error").mockImplementation();
+      const mockedFetch = fetchPublicKey as jest.MockedFunction<
+        typeof fetchPublicKey
+      >;
+      const fiveMinsAgo = new Date();
+      fiveMinsAgo.setMinutes(fiveMinsAgo.getMinutes() - 5);
+      mockedFetch.mockResolvedValue({ keys: [keyOne], lastUpdated: fiveMinsAgo });
+
+      const panda = await createDefaultPandaWith();
+      const fetchesBefore = mockedFetch.mock.calls.length;
+      const fetchesSinceStart = () => mockedFetch.mock.calls.length - fetchesBefore;
+
+      mockedFetch.mockRejectedValue(new Error("S3 is down"));
+      await expect(panda.getPublicKeys()).resolves.toStrictEqual([keyOne]);
+      expect(fetchesSinceStart()).toEqual(1);
+
+      // within the (1s) backoff window: no more fetches
+      for (let i = 0; i < 5; i++) {
+        await expect(panda.verify("cookiename=YQ==.YQ==")).resolves.toStrictEqual({
+          success: false,
+          reason: "invalid-cookie",
+        });
+      }
+      expect(fetchesSinceStart()).toEqual(1);
+
+      jest.advanceTimersByTime(1001);
+      await panda.getPublicKeys();
+      expect(fetchesSinceStart()).toEqual(2);
+
+      // backoff has doubled to 2s
+      jest.advanceTimersByTime(1001);
+      await panda.getPublicKeys();
+      expect(fetchesSinceStart()).toEqual(2);
+      jest.advanceTimersByTime(1000);
+
+      // successful (but still stale) fetch resets the backoff
+      mockedFetch.mockResolvedValue({ keys: [keyTwo], lastUpdated: fiveMinsAgo });
+      await expect(panda.getPublicKeys()).resolves.toStrictEqual([keyTwo]);
+      expect(fetchesSinceStart()).toEqual(3);
+
+      mockedFetch.mockRejectedValue(new Error("S3 is down"));
+      await expect(panda.getPublicKeys()).resolves.toStrictEqual([keyTwo]);
+      expect(fetchesSinceStart()).toEqual(4);
+      jest.advanceTimersByTime(1001);
+      await panda.getPublicKeys();
+      expect(fetchesSinceStart()).toEqual(5);
+
+      errorSpy.mockRestore();
+    });
   });
 
   describe("decode", () => {
