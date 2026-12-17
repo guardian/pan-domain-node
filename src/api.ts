@@ -79,6 +79,6 @@ export interface User {
 export type ValidateUserFn = (user: User) => boolean;
 
 export function guardianValidation(user: User): boolean {
-    const isGuardianUser = user.email.indexOf('guardian.co.uk') !== -1;
+    const isGuardianUser = user.email.endsWith("@guardian.co.uk");
     return isGuardianUser && user.multifactor;
 }
