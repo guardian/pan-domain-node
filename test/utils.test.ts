@@ -1,6 +1,7 @@
 import {
   calculateKeyObjectHashId,
   logKeyDiffs,
+  parseCookieParams,
   toKeyObject,
 } from "../src/utils";
 import { generatePublicKey } from "./fixtures";
@@ -43,5 +44,28 @@ describe("logKeyDiffs", () => {
     expect(logSpy).toHaveBeenCalledWith(
       `Public keys removed. Key hashes: ${calculateKeyObjectHashId(keyA)}`,
     );
+  });
+});
+
+describe("parseCookieParams", () => {
+  test("parses well-formed data", () => {
+    const params = parseCookieParams("a=1&b=&c=x%3Dy");
+    expect(params && Object.fromEntries(params)).toStrictEqual({
+      a: "1",
+      b: "",
+      c: "x=y",
+    });
+  });
+
+  test.each([
+    ["a duplicated key", "email=a@guardian.co.uk&email=b@bbc.co.uk"],
+    ["a duplicated (url-encoded) key", "email=a@guardian.co.uk&%65mail=b"],
+    ["a segment without '='", "a=1&b"],
+    ["an empty segment", "a=1&&b=2"],
+    ["a trailing '&'", "a=1&"],
+    ["an empty key", "a=1&=2"],
+    ["empty data", ""],
+  ])("rejects data with %s", (_name, data) => {
+    expect(parseCookieParams(data)).toBeUndefined();
   });
 });

@@ -17,8 +17,31 @@ export function toKeyObject(publicKeyString: string): crypto.KeyObject {
   );
 }
 
-export function parseUser(data: string): User {
+/**
+ * Parses the (signature-verified) cookie data, a `key=value&key=value...` string.
+ * Returns `undefined` if it is malformed: any segment without '=' (including empty
+ * segments), an empty key, or a duplicated key. This matches the Scala
+ * pan-domain-authentication parser, so all implementations agree on what a cookie means.
+ */
+export function parseCookieParams(data: string): URLSearchParams | undefined {
+  const segments = data.split("&");
+  if (segments.some((segment) => segment.indexOf("=") <= 0)) {
+    return undefined;
+  }
   const params = new URLSearchParams(data);
+  const keys = [...params.keys()];
+  if (keys.length !== segments.length || new Set(keys).size !== keys.length) {
+    return undefined;
+  }
+  return params;
+}
+
+export function parseUser(data: string): User {
+  const maybeParams = parseCookieParams(data);
+  if (maybeParams === undefined) {
+    throw new Error("Malformed cookie data");
+  }
+  const params: URLSearchParams = maybeParams;
 
   function stringField(name: string): string {
     const value = params.get(name);
