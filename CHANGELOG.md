@@ -1,5 +1,11 @@
 # @guardian/pan-domain-node
 
+## 3.0.1
+
+### Patch Changes
+
+- 852f274: Stricter check for guardian email addresses
+
 ## 3.0.0
 
 ### Major Changes

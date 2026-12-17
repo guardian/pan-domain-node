@@ -1,6 +1,6 @@
 {
   "name": "@guardian/pan-domain-node",
-  "version": "3.0.0",
+  "version": "3.0.1",
   "description": "NodeJs implementation of Guardian pan-domain auth verification",
   "main": "dist/src/api.js",
   "types": "dist/src/api.d.ts",
